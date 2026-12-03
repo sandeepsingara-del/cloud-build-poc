@@ -1,0 +1,74 @@
+substitutions:
+  _REGION: us-central1
+  _REPO: sandeep-repo
+  _SERVICE: my-app
+  _SEVERITY: 'CRITICAL|HIGH'
+  _SBOM_BUCKET: sandeep-poc-bucket
+
+steps:
+  - id: test
+    name: python:3.14-slim
+    entrypoint: bash
+    args:
+      - -c
+      - pip install -r requirements.txt && python -m unittest -v
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -t
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - .
+
+  - id: scan
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        gcloud artifacts docker images scan \
+          ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA \
+          --format='value(response.scan)' > /workspace/scan_id.txt
+
+  - id: show-vulns
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        gcloud artifacts docker images list-vulnerabilities $(cat /workspace/scan_id.txt) \
+          --format='value(vulnerability.effectiveSeverity,noteName,vulnerability.packageIssue[0].affectedPackage)' \
+          | grep -E '^(HIGH|CRITICAL)' | sort | uniq | head -60 || true
+
+  - id: severity-check
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        gcloud artifacts docker images list-vulnerabilities $(cat /workspace/scan_id.txt) \
+          --format='value(vulnerability.effectiveSeverity)' | \
+        if grep -Exq "${_SEVERITY}"; then echo 'Failed vulnerability check' && exit 1; else exit 0; fi
+
+  - id: sbom
+    name: anchore/syft:v1.42.3
+    args:
+      - docker:${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+      - -o
+      - spdx-json=/workspace/sbom.spdx.json
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_SERVICE}:$SHORT_SHA
+
+artifacts:
+  objects:
+    location: gs://${_SBOM_BUCKET}/sbom/$BUILD_ID/
+    paths:
+      - sbom.spdx.json
+
+options:
+  requestedVerifyOption: VERIFIED
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 1800s
